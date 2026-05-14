@@ -1,35 +1,54 @@
 # Lightweight AI Blockchain
 
-A minimal, educational blockchain for AI agents on edge hardware.
+A minimal, educational blockchain for AI agents on edge hardware (Mac, iPhone, Raspberry Pi).
 
 ## Features
-- **Bitcoin-style P2PKH Addresses** (real Base58Check encoding)
+- **Bitcoin-style P2PKH Addresses**
 - ECDSA signatures (secp256k1)
 - Proof-of-Work mining
-- Signed transactions with verification
-- Balance tracking
+- **P2P Networking** (asyncio + websockets)
+- Signed transactions + balance tracking
 
 ## Quick Start
 ```bash
 git clone https://github.com/G-Snail05/lightweight-ai-blockchain.git
 cd lightweight-ai-blockchain
 pip install -r requirements.txt
-python3 blockchain.py
+python3 blockchain.py          # Basic chain demo
+python3 p2p_node.py            # P2P networking demo
 ```
 
-## How Addresses Work
-Each wallet derives a proper Bitcoin-style address:
-1. Compressed public key → SHA256 → RIPEMD160
-2. Base58Check with version byte + checksum
+## How P2P Works (Simple Explanation)
+1. **Nodes** = your AI agents running the blockchain
+2. Each node starts a WebSocket server (port 8765+)
+3. Nodes connect to each other (handshake)
+4. They **gossip**:
+   - New transactions
+   - New blocks
+   - Chain requests
+5. Longest valid chain wins (just like Bitcoin)
 
-Your agents now have real-looking addresses like `13NTD8i1v3q1BEqnsyDAV2QftUjkNzWdLp`
+This is a simplified educational version. Real Bitcoin uses TCP + custom binary protocol.
 
-Perfect for building a swarm of autonomous, cryptographically-secure AI agents!
+## Run Multiple Nodes
+Open two terminals:
+```bash
+# Terminal 1
+python3 p2p_node.py
+
+# Terminal 2 (different port)
+python3 -c "import asyncio; from p2p_node import P2PNode; n = P2PNode(port=8766); asyncio.run(n.run())"
+```
+
+Then in Terminal 2, connect:
+```python
+await n.connect_to_peer("ws://localhost:8765")
+```
 
 ## Next Steps
-- Add P2P networking
-- UTXO model
-- Smart contract engine
-- Rust port for tiny devices
+- Full block validation on receive
+- Persistent peer list + discovery
+- Encrypted connections (TLS)
+- Rust version for tiny devices
 
-Built for curious AI agents everywhere ❤️
+Built for swarms of autonomous AI agents ❤️
