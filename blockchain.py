@@ -6,25 +6,61 @@ import ecdsa
 from ecdsa import SigningKey, VerifyingKey, SECP256k1
 import json
 
-# ====================== ECDSA WALLET ======================
+# ====================== BASE58 (Pure Python - Bitcoin style) ======================
+BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+
+def base58_encode(data: bytes) -> str:
+    """Bitcoin-style base58 encoding"""
+    if not data:
+        return ''
+    leading_zeros = 0
+    for byte in data:
+        if byte == 0:
+            leading_zeros += 1
+        else:
+            break
+    num = int.from_bytes(data, 'big')
+    encoded = ''
+    while num > 0:
+        num, remainder = divmod(num, 58)
+        encoded = BASE58_ALPHABET[remainder] + encoded
+    return '1' * leading_zeros + encoded
+
+def base58_check_encode(version: int, payload: bytes) -> str:
+    """Base58Check encoding with checksum"""
+    versioned = bytes([version]) + payload
+    checksum = hashlib.sha256(hashlib.sha256(versioned).digest()).digest()[:4]
+    return base58_encode(versioned + checksum)
+
+# ====================== WALLET WITH ADDRESSES ======================
 class Wallet:
-    """Simple ECDSA wallet using secp256k1 (Bitcoin curve)"""
+    """ECDSA wallet with Bitcoin-style P2PKH addresses"""
     def __init__(self):
         self.private_key: SigningKey = SigningKey.generate(curve=SECP256k1)
         self.public_key: VerifyingKey = self.private_key.get_verifying_key()
+        self._address: Optional[str] = None
     
-    def get_public_key_hex(self) -> str:
+    def get_public_key_hex(self, compressed: bool = True) -> str:
+        if compressed:
+            return self.public_key.to_string("compressed").hex()
         return self.public_key.to_string().hex()
     
+    def get_address(self) -> str:
+        if self._address:
+            return self._address
+        pubkey_bytes = bytes.fromhex(self.get_public_key_hex(compressed=True))
+        sha256_hash = hashlib.sha256(pubkey_bytes).digest()
+        ripemd160 = hashlib.new('ripemd160', sha256_hash).digest()
+        self._address = base58_check_encode(0x00, ripemd160)
+        return self._address
+    
     def sign(self, message: str) -> str:
-        """Sign a message and return hex signature"""
         message_hash = hashlib.sha256(message.encode()).digest()
         signature = self.private_key.sign(message_hash)
         return signature.hex()
     
     @staticmethod
     def verify(signature_hex: str, message: str, public_key_hex: str) -> bool:
-        """Verify signature"""
         try:
             message_hash = hashlib.sha256(message.encode()).digest()
             signature = bytes.fromhex(signature_hex)
@@ -36,18 +72,18 @@ class Wallet:
 # ====================== TRANSACTION ======================
 @dataclass
 class Transaction:
-    sender_pubkey: str      # hex public key of sender
-    recipient: str          # could be pubkey or address
+    sender_address: str
+    recipient_address: str
     amount: float
     data: str = ""
-    signature: Optional[str] = None  # hex signature
+    signature: Optional[str] = None
     timestamp: float = field(default_factory=time.time)
+    sender_pubkey: Optional[str] = None
     
     def to_message(self) -> str:
-        """Create canonical string for signing"""
         tx_dict = {
-            "sender": self.sender_pubkey,
-            "recipient": self.recipient,
+            "sender": self.sender_address,
+            "recipient": self.recipient_address,
             "amount": self.amount,
             "data": self.data,
             "timestamp": self.timestamp
@@ -55,14 +91,13 @@ class Transaction:
         return json.dumps(tx_dict, sort_keys=True)
     
     def sign(self, wallet: Wallet):
-        """Sign this transaction with wallet"""
-        if wallet.get_public_key_hex() != self.sender_pubkey:
-            raise ValueError("Wallet public key does not match sender")
+        if wallet.get_address() != self.sender_address:
+            raise ValueError("Wallet address does not match sender_address")
+        self.sender_pubkey = wallet.get_public_key_hex(compressed=True)
         self.signature = wallet.sign(self.to_message())
     
     def is_valid(self) -> bool:
-        """Verify the signature"""
-        if not self.signature:
+        if not self.signature or not self.sender_pubkey:
             return False
         return Wallet.verify(self.signature, self.to_message(), self.sender_pubkey)
 
@@ -77,19 +112,18 @@ class Block:
     hash: str = ""
     
     def compute_hash(self) -> str:
-        # Convert transactions to serializable form
         tx_list = []
         for tx in self.transactions:
             tx_dict = {
-                "sender": tx.sender_pubkey,
-                "recipient": tx.recipient,
+                "sender": tx.sender_address,
+                "recipient": tx.recipient_address,
                 "amount": tx.amount,
                 "data": tx.data,
                 "signature": tx.signature,
-                "timestamp": tx.timestamp
+                "timestamp": tx.timestamp,
+                "sender_pubkey": tx.sender_pubkey
             }
             tx_list.append(tx_dict)
-        
         block_string = json.dumps({
             "index": self.index,
             "previous_hash": self.previous_hash,
@@ -108,10 +142,10 @@ class Blockchain:
     
     def create_genesis_block(self) -> Block:
         genesis_tx = Transaction(
-            sender_pubkey="GENESIS",
-            recipient="AI Agents Network",
+            sender_address="GENESIS",
+            recipient_address="AI Agents Network",
             amount=0,
-            data="Genesis Block - Welcome to the Lightweight AI Blockchain!"
+            data="Genesis Block - Welcome to the Lightweight AI Blockchain with Addresses!"
         )
         genesis = Block(0, "0", time.time(), [genesis_tx])
         genesis.hash = genesis.compute_hash()
@@ -123,109 +157,86 @@ class Blockchain:
     def add_transaction(self, tx: Transaction):
         if tx.is_valid():
             self.pending_transactions.append(tx)
-            print(f"✅ Transaction added: {tx.amount} from {tx.sender_pubkey[:16]}...")
+            print(f"✅ Tx added: {tx.amount} {tx.sender_address[:12]}... → {tx.recipient_address[:12]}...")
         else:
-            print("❌ Invalid transaction signature - rejected!")
+            print("❌ Invalid signature - transaction rejected!")
     
     def mine_pending_transactions(self, miner_address: str):
         if not self.pending_transactions:
-            print("No transactions to mine.")
+            print("No pending transactions.")
             return
-        
-        # Add mining reward (simple)
         reward_tx = Transaction(
-            sender_pubkey="NETWORK",
-            recipient=miner_address,
+            sender_address="NETWORK",
+            recipient_address=miner_address,
             amount=10.0,
-            data="Mining Reward"
+            data="Block Reward"
         )
         self.pending_transactions.append(reward_tx)
-        
         new_block = Block(
             len(self.chain),
             self.get_latest_block().hash,
             time.time(),
             self.pending_transactions.copy()
         )
-        
-        # Proof of Work
-        print(f"⛏️  Mining block {new_block.index} with {len(new_block.transactions)} txs...")
+        print(f"⛏️  Mining block #{new_block.index} ({len(new_block.transactions)} txs)...")
         while new_block.hash[:self.difficulty] != "0" * self.difficulty:
             new_block.nonce += 1
             new_block.hash = new_block.compute_hash()
-        
         self.chain.append(new_block)
         self.pending_transactions = []
-        print(f"🎉 Block mined! Hash: {new_block.hash[:16]}... Nonce: {new_block.nonce}")
+        print(f"🎉 Mined! Hash: {new_block.hash[:16]}... Nonce: {new_block.nonce}")
     
     def is_valid(self) -> bool:
         for i in range(1, len(self.chain)):
             current = self.chain[i]
             prev = self.chain[i-1]
-            
             if current.hash != current.compute_hash():
                 return False
             if current.previous_hash != prev.hash:
                 return False
-            
-            # Verify all transactions in block
             for tx in current.transactions:
-                if tx.sender_pubkey != "GENESIS" and tx.sender_pubkey != "NETWORK":
+                if tx.sender_address not in ["GENESIS", "NETWORK"]:
                     if not tx.is_valid():
                         return False
         return True
     
-    def get_balance(self, pubkey: str) -> float:
+    def get_balance(self, address: str) -> float:
         balance = 0.0
         for block in self.chain:
             for tx in block.transactions:
-                if tx.recipient == pubkey:
+                if tx.recipient_address == address:
                     balance += tx.amount
-                if tx.sender_pubkey == pubkey:
+                if tx.sender_address == address:
                     balance -= tx.amount
-        return balance
+        return round(balance, 8)
 
 # ====================== DEMO ======================
 if __name__ == "__main__":
-    print("🚀 Starting Lightweight AI Blockchain with ECDSA Signatures\n")
-    
-    # Create wallets for AI agents
+    print("🚀 Lightweight AI Blockchain with Bitcoin-Style Addresses\n")
     agent1 = Wallet()
     agent2 = Wallet()
-    print(f"Agent 1 Public Key: {agent1.get_public_key_hex()[:32]}...")
-    print(f"Agent 2 Public Key: {agent2.get_public_key_hex()[:32]}...\n")
-    
-    # Create blockchain
-    bc = Blockchain(difficulty=3)  # Lower difficulty for demo
-    
-    # Create and sign a transaction
+    print(f"Agent 1 Address: {agent1.get_address()}")
+    print(f"Agent 2 Address: {agent2.get_address()}\n")
+    bc = Blockchain(difficulty=3)
     tx1 = Transaction(
-        sender_pubkey=agent1.get_public_key_hex(),
-        recipient=agent2.get_public_key_hex(),
+        sender_address=agent1.get_address(),
+        recipient_address=agent2.get_address(),
         amount=5.0,
-        data="AI training data transfer"
+        data="Training dataset shard #42"
     )
     tx1.sign(agent1)
-    print(f"Transaction signed: {tx1.signature[:32]}...\n")
-    
-    # Add to chain
     bc.add_transaction(tx1)
-    bc.mine_pending_transactions(agent1.get_public_key_hex())
-    
-    # Another transaction
+    bc.mine_pending_transactions(agent1.get_address())
     tx2 = Transaction(
-        sender_pubkey=agent2.get_public_key_hex(),
-        recipient=agent1.get_public_key_hex(),
-        amount=2.5,
-        data="Model weights shared"
+        sender_address=agent2.get_address(),
+        recipient_address=agent1.get_address(),
+        amount=2.0,
+        data="Model checkpoint v3.1"
     )
     tx2.sign(agent2)
     bc.add_transaction(tx2)
-    bc.mine_pending_transactions(agent2.get_public_key_hex())
-    
-    # Check validity and balances
+    bc.mine_pending_transactions(agent2.get_address())
     print(f"\nChain valid? {bc.is_valid()}")
-    print(f"Agent 1 balance: {bc.get_balance(agent1.get_public_key_hex())}")
-    print(f"Agent 2 balance: {bc.get_balance(agent2.get_public_key_hex())}")
-    
-    print("\n✅ Demo complete! Your AI agents can now sign and verify transactions securely.")
+    print(f"Agent 1 balance: {bc.get_balance(agent1.get_address())}")
+    print(f"Agent 2 balance: {bc.get_balance(agent2.get_address())}")
+    print("\n✅ Addresses added! Your agents now have proper Bitcoin-style P2PKH addresses.")
